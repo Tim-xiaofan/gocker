@@ -9,6 +9,8 @@ import (
 )
 
 func main() {
+	log.SetFlags(log.Lshortfile)
+
 	app := cli.NewApp()
 	app.Name = "gocker"
 	app.Usage = "gocker 是 golang 编写的精简版 Docker，目的是学习 Docker 的运行原理。"

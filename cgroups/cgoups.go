@@ -2,7 +2,7 @@ package cgroups
 
 import (
 	"fmt"
-	"io/ioutil"
+	"log"
 	"os"
 	"path"
 	"strconv"
@@ -22,66 +22,55 @@ func NewCgroups() *Cgroups {
 	return &Cgroups{}
 }
 
+// 把容器的 pid 写入到该组的 cgroup.procs 文件中，使得 cgroups 限制对容器进程生效
 func (c *Cgroups) Apply(pid int) error {
-	if c.CPU != 0 {
-		cpuCgroupPath, err := getCgroupPath("cpu", true)
+	if c.CPU != 0 || c.Memory != 0 {
+		cpuCgroupPath, err := getCgroupPath()
 		if err != nil {
 			return err
 		}
-		err = ioutil.WriteFile(path.Join(cpuCgroupPath, "tasks"), []byte(strconv.Itoa(pid)), 0644)
+		err = os.WriteFile(path.Join(cpuCgroupPath, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0644)
 		if err != nil {
-			return fmt.Errorf("set cgroup cpu fail %v", err)
-		}
-	}
-	if c.Memory != 0 {
-		memoryCgroupPath, err := getCgroupPath("memory", true)
-		if err != nil {
-			return err
-		}
-		err = ioutil.WriteFile(path.Join(memoryCgroupPath, "tasks"), []byte(strconv.Itoa(pid)), 0644)
-		if err != nil {
-			return fmt.Errorf("set cgroup memory fail %v", err)
+			return fmt.Errorf("set cgroup procs error: %v", err)
 		}
 	}
 	return nil
 }
 
-// 释放cgroup
+// 释放 cgroup
 func (c *Cgroups) Destroy() error {
-	if c.CPU != 0 {
-		cpuCgroupPath, err := getCgroupPath("cpu", false)
-		if err != nil {
-			return err
-		}
-		return os.RemoveAll(cpuCgroupPath)
-	}
-	if c.Memory != 0 {
-		memoryCgroupPath, err := getCgroupPath("memory", false)
-		if err != nil {
-			return err
-		}
-		return os.RemoveAll(memoryCgroupPath)
-	}
-	return nil
+	p, _ := getCgroupPath()
+	return os.RemoveAll(p)
 }
 
+// 设置 CPU 百分比限制
 func (c *Cgroups) SetCPULimit(cpu int) error {
-	cpuCgroupPath, err := getCgroupPath("cpu", true)
+	cpuCgroupPath, err := getCgroupPath()
 	if err != nil {
 		return err
 	}
-	if err := ioutil.WriteFile(path.Join(cpuCgroupPath, "cpu.cfs_quota_us"), []byte(strconv.Itoa(cpu*100000)), 0644); err != nil {
-		return fmt.Errorf("set cpu limit fail %v", err)
+	if cpu <= 0 {
+		return fmt.Errorf("invalid cpu limit: %d", cpu)
 	}
+
+	const period = 100000
+	quota := cpu * period / 100
+	cpuMax := fmt.Sprintf("%d %d", quota, period)
+
+	if err := os.WriteFile(path.Join(cpuCgroupPath, "cpu.max"), []byte(cpuMax), 0644); err != nil {
+		return fmt.Errorf("set cpu limit fail, cpu.max=%s, err=%w", cpuMax, err)
+	}
+	log.Printf("Setting cpu %d%%: cpu.max=%s, cpuCgroupPath=%v", cpu, cpuMax, cpuCgroupPath)
 	return nil
 }
 
+// 设置内存大小限制
 func (c *Cgroups) SetMemoryLimit(memory int) error {
-	memoryCgroupPath, err := getCgroupPath("memory", true)
+	memoryCgroupPath, err := getCgroupPath()
 	if err != nil {
 		return err
 	}
-	if err := ioutil.WriteFile(path.Join(memoryCgroupPath, "memory.limit_in_bytes"), []byte(strconv.Itoa(memory*1024*1024)), 0644); err != nil {
+	if err := os.WriteFile(path.Join(memoryCgroupPath, "memory.max"), []byte(strconv.Itoa(memory*1024*1024)), 0644); err != nil {
 		return fmt.Errorf("set memory limit fail %v", err)
 	}
 	return nil

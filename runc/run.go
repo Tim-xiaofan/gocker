@@ -3,7 +3,7 @@ package runc
 import (
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -30,7 +30,7 @@ var RunCommand = &cli.Command{
 		},
 		&cli.IntFlag{
 			Name:  "cpus",
-			Usage: "CPU 限制，单位核",
+			Usage: "CPU 限制，单位百分数",
 		},
 		&cli.IntFlag{
 			Name:  "m",
@@ -47,9 +47,8 @@ var RunCommand = &cli.Command{
 		}
 
 		tty := context.Bool("it")
-		rootfs := context.String("rootfs")
 
-		cmd := exec.Command("/proc/self/exe", "init")
+		cmd := exec.Command("/proc/self/exe", "init", context.String("rootfs"))
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Cloneflags: syscall.CLONE_NEWNS |
 				syscall.CLONE_NEWUTS |
@@ -64,7 +63,6 @@ var RunCommand = &cli.Command{
 		}
 
 		cmd.ExtraFiles = []*os.File{read}
-		cmd.Dir = rootfs
 
 		if err := cmd.Start(); err != nil {
 			log.Println("command start error", err)
@@ -79,12 +77,16 @@ var RunCommand = &cli.Command{
 		cpus := context.Int("cpus")
 		if cpus != 0 {
 			cgroup.CPU = cpus
-			cgroup.SetCPULimit(cpus)
+			if err := cgroup.SetCPULimit(cpus); err != nil {
+				log.Fatalf("SetCPULimit error: %v", err)
+			}
 		}
 		m := context.Int("m")
 		if m != 0 {
 			cgroup.Memory = m
-			cgroup.SetMemoryLimit(m)
+			if err := cgroup.SetMemoryLimit(m); err != nil {
+				log.Fatalf("SetMemoryLimit error: %v", err)
+			}
 		}
 		cgroup.Apply(cmd.Process.Pid)
 
@@ -97,6 +99,15 @@ var InitCommand = &cli.Command{
 	Name:  "init",
 	Usage: "初始化容器进程，请勿直接调用！",
 	Action: func(context *cli.Context) error {
+		rootfs := context.Args().Get(0)
+		if rootfs == "" {
+			return fmt.Errorf("rootfs path is empty")
+		}
+
+		if err := os.Chdir(rootfs); err != nil {
+			return fmt.Errorf("chdir to rootfs %s error: %v", rootfs, err)
+		}
+
 		pwd, err := os.Getwd()
 		if err != nil {
 			log.Printf("Get current path error %v", err)
@@ -105,7 +116,7 @@ var InitCommand = &cli.Command{
 
 		log.Println("Current path is ", pwd)
 		cmdArray := readCommandArray()
-		if cmdArray == nil || len(cmdArray) == 0 {
+		if len(cmdArray) == 0 {
 			return fmt.Errorf("Command is empty")
 		}
 
@@ -117,7 +128,7 @@ var InitCommand = &cli.Command{
 			return err
 		}
 
-		//mount proc
+		// mount proc
 		defaultMountFlags := syscall.MS_NOEXEC | syscall.MS_NOSUID | syscall.MS_NODEV
 		syscall.Mount("proc", "/proc", "proc", uintptr(defaultMountFlags), "")
 
@@ -144,24 +155,32 @@ var InitCommand = &cli.Command{
 
 func pivotRoot(root string) error {
 	// 确保新 root 和老 root 不在同一目录
-	// MS_BIND：执行bind挂载，使文件或者子目录树在文件系统内的另一个点上可视。
+	// 1. 解决共享传播问题：把根改为私有，防止 pivot_root 被内核拒绝
+	if err := syscall.Mount("", "/", "", syscall.MS_PRIVATE|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("make root mount private error: %w", err)
+	}
+
+	// 2. 解决挂载点问题：把文件夹变成挂载点，满足 pivot_root 的参数要求
+	// MS_BIND：执行 bind 挂载，使文件或者子目录树在文件系统内的另一个点上可视。
 	// MS_REC： 创建递归绑定挂载，递归更改传播类型
 	if err := syscall.Mount(root, root, "bind", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
-		return fmt.Errorf("Mount rootfs to itself error: %v", err)
+		return fmt.Errorf("mount rootfs to itself error: %w", err)
 	}
 
 	// 创建 .pivot_root 文件夹，用于存储 old_root
 	pivotDir := filepath.Join(root, ".pivot_root")
-	if err := os.Mkdir(pivotDir, 0777); err != nil {
-		return err
+	if err := os.MkdirAll(pivotDir, 0700); err != nil {
+		return fmt.Errorf("mkdir pivot_root dir error: %w", err)
 	}
+
 	// 调用 Golang 封装的 PivotRoot
 	if err := syscall.PivotRoot(root, pivotDir); err != nil {
-		return fmt.Errorf("pivot_root %v", err)
+		return fmt.Errorf("pivot_root %w", err)
 	}
+	
 	// 修改工作目录
 	if err := syscall.Chdir("/"); err != nil {
-		return fmt.Errorf("chdir / %v", err)
+		return fmt.Errorf("unmount pivot_root dir %v", err)
 	}
 
 	pivotDir = filepath.Join("/", ".pivot_root")
@@ -169,13 +188,17 @@ func pivotRoot(root string) error {
 	if err := syscall.Unmount(pivotDir, syscall.MNT_DETACH); err != nil {
 		return fmt.Errorf("unmount pivot_root dir %v", err)
 	}
+
 	// 删除临时文件夹 .pivot_root
-	return os.Remove(pivotDir)
+	if err := os.RemoveAll(pivotDir); err != nil {
+		return fmt.Errorf("remove pivot_root dir %w", err)
+	}
+	return nil
 }
 
 func readCommandArray() []string {
 	pipe := os.NewFile(uintptr(3), "pipe")
-	msg, err := ioutil.ReadAll(pipe)
+	msg, err := io.ReadAll(pipe)
 	if err != nil {
 		log.Printf("init read pipe error %v", err)
 		return nil
